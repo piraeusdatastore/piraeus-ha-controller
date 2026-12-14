@@ -18,6 +18,7 @@ import (
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
 	"github.com/piraeusdatastore/piraeus-ha-controller/pkg/cleaners"
@@ -659,17 +661,42 @@ func TaintNode(ctx context.Context, client kubernetes.Interface, node *corev1.No
 		return false, nil
 	}
 
-	for i := range node.Spec.Taints {
-		if node.Spec.Taints[i].MatchTaint(&taint) {
-			return false, nil
+	tainted := false
+	// Update instead of patch, because NodeSpec.Taints has no merge key and a patch would drop other taints.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		for i := range node.Spec.Taints {
+			if node.Spec.Taints[i].MatchTaint(&taint) {
+				return nil
+			}
 		}
-	}
 
-	node.Spec.Taints = append(node.Spec.Taints, taint)
-	_, err := client.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{FieldManager: metadata.FieldManager})
+		// The node may come from the informer cache, which must not be modified.
+		updated := node.DeepCopy()
+		updated.Spec.Taints = append(updated.Spec.Taints, taint)
+		_, err := client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{FieldManager: metadata.FieldManager})
+		if errors.IsConflict(err) {
+			// The cache does not see the taint another reconciler just added, so read the node again.
+			fresh, getErr := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+			if getErr != nil {
+				return getErr
+			}
+
+			node = fresh
+
+			return err
+		}
+
+		if err != nil {
+			return err
+		}
+
+		tainted = true
+
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("failed to apply node taint: %w", err)
 	}
 
-	return true, nil
+	return tainted, nil
 }

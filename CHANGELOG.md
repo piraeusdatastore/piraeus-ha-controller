@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Apply the node taint and its event after a failed taint update. Before, pods could be evicted from the node without
+  the taint.
+
 ## [1.3.4] - 2026-09-01
 
 ### Fixed
