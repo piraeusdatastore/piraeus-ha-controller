@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep the VolumeAttachment of a failed node while a Pod using the volume stays on that node, because it is still
+  starting on a ready node or is exempt from eviction. The volume is still in use there, so the VolumeAttachment
+  got stuck in deletion. Pending Pods on a node that is not ready are now deleted like Running Pods.
+
 ## [1.3.4] - 2026-09-01
 
 ### Fixed
