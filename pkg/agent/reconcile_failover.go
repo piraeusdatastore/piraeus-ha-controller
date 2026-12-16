@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -102,14 +103,14 @@ func (f *failoverReconciler) reconcileConnection(ctx context.Context, req *Recon
 		return
 	}
 
-	var runningNodePods []*corev1.Pod
+	var nodePods []*corev1.Pod
 	for _, pod := range req.Pods {
-		if pod.Status.Phase != corev1.PodRunning {
+		if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
 			continue
 		}
 
 		if pod.Spec.NodeName == conn.Name {
-			runningNodePods = append(runningNodePods, pod)
+			nodePods = append(nodePods, pod)
 		}
 	}
 
@@ -121,7 +122,7 @@ func (f *failoverReconciler) reconcileConnection(ctx context.Context, req *Recon
 		}
 	}
 
-	if len(runningNodePods) == 0 && va == nil {
+	if len(nodePods) == 0 && va == nil {
 		klog.V(3).Infof("resource '%s' on node '%s' has failed, but nothing to evict", req.Resource.Name, conn.Name)
 		return
 	}
@@ -141,7 +142,7 @@ func (f *failoverReconciler) reconcileConnection(ctx context.Context, req *Recon
 
 	klog.V(1).Infof("resource '%s' on node '%s' has failed, evicting", req.Resource.Name, conn.Name)
 
-	err := f.evictPods(ctx, &req.Resource.State, req.Volume, runningNodePods, va, node, req.RefTime, recorder)
+	err := f.evictPods(ctx, &req.Resource.State, req.Volume, nodePods, va, node, req.RefTime, recorder)
 	if err != nil {
 		klog.V(1).ErrorS(err, "failed to fail-over resource")
 	}
@@ -171,29 +172,39 @@ func (f *failoverReconciler) evictPods(ctx context.Context, res *DrbdResourceSta
 	klog.V(2).Infof("resource '%s' requires eviction of %d pods", res.Name, len(pods))
 
 	errs := make([]error, len(pods))
+	skipped := make([]bool, len(pods))
 	wg := sync.WaitGroup{}
 	wg.Add(len(pods))
 
 	for i := range pods {
-		go func(pod *corev1.Pod, errLoc *error) {
+		go func(pod *corev1.Pod, errLoc *error, skippedLoc *bool) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(ctx, f.opt.Timeout())
 			defer cancel()
 
 			klog.V(2).Infof("Evicting pod '%s/%s'", pod.Namespace, pod.Name)
 
+			if pod.Status.Phase == corev1.PodPending && nodeReady(node) {
+				klog.V(2).Infof("Pod '%s/%s' is still starting on ready node %s, not evicting", pod.Namespace, pod.Name, node.Name)
+				*skippedLoc = true
+				return
+			}
+
 			if len(pod.ObjectMeta.OwnerReferences) == 0 {
 				klog.V(2).Infof("Pod '%s/%s' does not have an owner", pod.Namespace, pod.Name)
+				*skippedLoc = true
 				return
 			}
 
 			if _, exists := pod.ObjectMeta.Annotations[metadata.AnnotationIgnoreFailOver]; exists {
 				klog.V(2).Infof("Pod '%s/%s' is exempt from eviction per annotation", pod.Namespace, pod.Name)
+				*skippedLoc = true
 				return
 			}
 
 			if !f.opt.FailOverUnsafePods && !f.OnlySafeVolumes(pod) {
 				klog.V(2).Infof("Pod '%s/%s' is exempt from eviction because of unsafe volumes", pod.Namespace, pod.Name)
+				*skippedLoc = true
 				return
 			}
 
@@ -230,7 +241,7 @@ func (f *failoverReconciler) evictPods(ctx context.Context, res *DrbdResourceSta
 			} else {
 				recorder.Eventf(pod, nil, corev1.EventTypeWarning, metadata.ReasonVolumeWithoutQuorum, metadata.ActionEvictedPod, "Pod was evicted because attached volume lost quorum")
 			}
-		}(pods[i], &errs[i])
+		}(pods[i], &errs[i], &skipped[i])
 	}
 
 	wg.Wait()
@@ -239,6 +250,11 @@ func (f *failoverReconciler) evictPods(ctx context.Context, res *DrbdResourceSta
 		if err != nil {
 			return fmt.Errorf("failed to evict at least one pod: %w", err)
 		}
+	}
+
+	if attachment != nil && slices.Contains(skipped, true) {
+		klog.V(2).Infof("resource '%s' keeps attachment on node %s, because not all pods were evicted", res.Name, attachment.Spec.NodeName)
+		return nil
 	}
 
 	if attachment != nil {
